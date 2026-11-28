@@ -17,7 +17,7 @@ search_guest() {
 
     found=0
 
-    while IFS=',' read -r id room guest phone email guests requests checkin checkout nights status
+    while IFS=',' read -r id room guest phone email guests requests checkin checkout nights status actual_in actual_out billed_total
     do
         if [[ "$id" == "$search" || "$guest" == *"$search"* ]]; then
             echo "Booking ID: $id"
@@ -44,13 +44,15 @@ search_guest() {
 init_db() {
     if [[ ! -f "$rooms_db" ]]; then
         cat <<EOF > "$rooms_db"
-101,AC,2500
-102,AC,2500
-103,Non-AC,1500
-104,Non-AC,1500
-201,AC,3500
+101,AC,Available,2500
+102,AC,Available,2500
+103,Non-AC,Available,1500
+104,Non-AC,Available,1500
+201,AC,Available,3500
 EOF
     fi
+    # Upgrade old room records from RoomNo,Type,Price to RoomNo,Type,Status,Price.
+sed -E -i 's/^([^,]+,[^,]+),([0-9]+)$/\1,Available,\2/' "$rooms_db"
     if [[ ! -f "$bookings_db" ]]; then
         touch "$bookings_db"
     fi
@@ -96,6 +98,10 @@ valid_date() {
     [[ "$(add_nights "$d" 0)" == "$d" ]]
 }
 
+iso_date() {
+    printf '%s-%s-%s\n' "${1:6:4}" "${1:3:2}" "${1:0:2}"
+}
+
 room_status() {
     awk -F',' -v r="$1" -v today="$(date +%Y%m%d)" '
         function ymd(d) { return (substr(d, 7, 4) substr(d, 4, 2) substr(d, 1, 2)) + 0 }
@@ -123,7 +129,12 @@ get_booking() {
 }
 
 set_booking_status() {
-    awk -F',' -v id="$1" -v s="$2" 'BEGIN {OFS=","} $1 == id {$11 = s} {print}' "$bookings_db" > "${bookings_db}.tmp" && mv "${bookings_db}.tmp" "$bookings_db"
+    local id="$1" status="$2"
+    local actual_in="${3:-}" actual_out="${4:-}" total="${5:-}"
+
+    # Keep fields 1–10. Write status, actual dates, and amount billed.
+    sed -E -i "s/^($id(,[^,]*){9}),.*$/\1,$status,$actual_in,$actual_out,$total/" \
+        "$bookings_db"
 }
 
 list_bookings() {
@@ -142,7 +153,9 @@ prompt_booking_id() {
         echo "Error: Booking ID must be digits only."
         return 1
     fi
-   IFS=',' read -r b_id b_room b_guest b_phone b_email b_guests b_requests b_in b_out b_nights b_status <<< "$(get_booking "$booking_id")"
+  IFS=',' read -r b_id b_room b_guest b_phone b_email b_guests \
+    b_requests b_in b_out b_nights b_status b_actual_in b_actual_out b_total \
+    <<< "$(get_booking "$booking_id")"
     if [[ -z "$b_id" ]]; then
         echo "Error: Booking #$booking_id does not exist."
         return 1
@@ -150,13 +163,35 @@ prompt_booking_id() {
 }
 
 view_rooms() {
-    echo -e "\nRoom Directory (status today): "
-    printf "%-10s %-12s %-15s %-10s\n" "RoomNo" "Type" "Status" "Price/Night"
-    while IFS=',' read -r room_no type price; do
-        printf "%-10s %-12s %-15s %-10s\n" "$room_no" "$type" "$(room_status "$room_no")" "₹$price"
-    done < "$rooms_db"
-}
+    local room_no type stored_status price status rows
 
+    # Build the room list with today's status from the bookings file.
+    rows=$(
+        while IFS=',' read -r room_no type stored_status price; do
+            status=$(room_status "$room_no") || exit 1
+            if [[ "$status" == "Occupied" ]]; then
+                status="Booked"
+            fi
+            printf '%s,%s,%s,%s\n' "$room_no" "$type" "$status" "$price"
+        done < "$rooms_db"
+    ) || return 1
+
+    if [[ "${1:-}" == "available" ]]; then
+        printf '\nAvailable rooms today\n'
+        rows=$(printf '%s\n' "$rows" | grep -E '^[^,]+,[^,]+,Available,')
+        if [[ -z "$rows" ]]; then
+            echo "No rooms available today."
+            return
+        fi
+    else
+        printf '\nRoom directory for today\n'
+    fi
+
+    printf '%-10s %-12s %-12s %s\n' "RoomNo" "Type" "Status" "Price/Night"
+    printf '%s\n' "$rows" | awk -F, '
+        { printf "%-10s %-12s %-12s ₹%s\n", $1, $2, $3, $4 }
+    '
+}
 view_bookings() {
     echo -e "\nAll Bookings: "
 
@@ -167,7 +202,7 @@ view_bookings() {
 
     printf "%-5s %-6s %-15s %-12s %-20s %-10s %-20s %-12s %-12s %-7s %-12s\n" "ID" "Room" "Guest" "Phone" "Email" "Guests" "Requests" "Check-In" "Check-Out" "Nights" "Status"
 
-    while IFS=',' read -r id room guest phone email guests requests checkin checkout nights status
+    while IFS=',' read -r id room guest phone email guests requests checkin checkout nights status actual_in actual_out billed_total
     do
         printf "%-5s %-6s %-15s %-12s %-20s %-10s %-20s %-12s %-12s %-7s %-12s\n" "$id" "$room" "$guest" "$phone" "$email" "$guests" "$requests" "$checkin" "$checkout" "$nights" "$status"
     done < "$bookings_db"
@@ -219,11 +254,18 @@ book_room() {
  if [[ -z "$requests" ]]; then
     requests="None"
  fi
- 
+ if [[ "$email" == *,* || "$requests" == *,* ]]; then
+    echo "Error: Email and special requests cannot contain commas."
+    return 1
+fi
     while true; do
         read -r -p "Enter Check-In Date (DD-MM-YYYY): " checkin_date || [[ -n "$checkin_date" ]] || input_closed
         if valid_date "$checkin_date"; then
-            break
+            if [[ "$(iso_date "$checkin_date")" < "$(date +%F)" ]]; then
+    echo "Error: Check-in date cannot be in the past."
+    continue
+fi
+break
         else
             echo "Invalid date! Please use DD-MM-YYYY (e.g., 25-11-2026)."
         fi
@@ -238,7 +280,13 @@ book_room() {
         fi
     done
 
-    checkout_date=$(add_nights "$checkin_date" "$nights")
+    checkout_date=$(date -u -d "$(iso_date "$checkin_date") + $nights days" \
+    +%d-%m-%Y 2>/dev/null)
+
+if ! valid_date "$checkout_date"; then
+    echo "Error: Could not calculate a valid checkout date."
+    return 1
+fi
     clashes=$(find_clashes "$room_no" "$checkin_date" "$checkout_date")
     if [[ -n "$clashes" ]]; then
         echo "Error: Room $room_no is already booked for part of $checkin_date to $checkout_date:"
@@ -269,7 +317,22 @@ check_in() {
         return
     fi
 
-    set_booking_status "$b_id" "Checked-In"
+    local actual_in
+actual_in=$(date +%F) || return 1
+local booked_start booked_end
+booked_start=$(iso_date "$b_in")
+booked_end=$(iso_date "$b_out")
+
+if [[ "$actual_in" < "$booked_start" || "$actual_in" > "$booked_end" ||
+      "$actual_in" == "$booked_end" ]]; then
+    echo "Error: Check-in is allowed from the booked arrival date through the day before checkout."
+    return 1
+fi
+
+if ! set_booking_status "$b_id" "Checked-In" "$actual_in"; then
+    echo "Error: Could not save check-in."
+    return 1
+fi
     echo "Success! $b_guest (Booking #$b_id) checked in to Room $b_room."
 }
 
@@ -286,19 +349,28 @@ check_out() {
         return
     fi
 
-    price=$(grep "^${b_room}," "$rooms_db" | cut -d',' -f3)
-    total=$((b_nights * price))
+   local price total billed_on
 
-    echo -e "\n----- BILL -----"
-    echo "Guest : $b_guest"
-    echo "Room  : $b_room"
-    echo "Stay  : $b_in to $b_out"
-    echo "Nights: $b_nights x ₹$price"
-    echo "Total : ₹$total"
-    echo "----------------"
+price=$(awk -F, -v room="$b_room" '$1 == room { print $4; exit }' "$rooms_db")
+if [[ ! "$price" =~ ^[0-9]+$ ]]; then
+    echo "Error: Could not find the room price."
+    return 1
+fi
 
-    set_booking_status "$b_id" "Checked-Out"
-    echo "Room $b_room is now available."
+total=$(LC_ALL=C awk -v nights="$b_nights" -v rate="$price" \
+    'BEGIN { printf "%.2f", nights * rate }') || return 1
+billed_on=$(date +%F) || return 1
+
+if ! set_booking_status "$b_id" "Checked-Out" "$b_actual_in" "$billed_on" "$total"; then
+    echo "Error: Could not save checkout and billing details."
+    return 1
+fi
+
+printf '\n----- INVOICE -----\n'
+printf 'Guest   %s\nRoom    %s\n' "$b_guest" "$b_room"
+printf 'Stay    %s to %s\n' "$b_in" "$b_out"
+printf 'Nights  %s x ₹%s\nTotal   ₹%s\n' "$b_nights" "$price" "$total"
+printf '%s\n' '-------------------'
 }
 
 cancel_booking() {
@@ -318,6 +390,70 @@ cancel_booking() {
     echo "Booking #$b_id for Room $b_room cancelled."
 }
 
+daily_occupancy() {
+    local report_date day total_rooms
+
+    read -r -p "Date (DD-MM-YYYY, blank for today): " report_date || return
+    if [[ -z "$report_date" ]]; then
+        report_date=$(date +%d-%m-%Y) || return 1
+    fi
+    if ! valid_date "$report_date"; then
+        echo "Error: Enter a valid date."
+        return 1
+    fi
+
+    day=$(iso_date "$report_date")
+    if [[ "$day" > "$(date +%F)" ]]; then
+        echo "Error: Choose today or a past date."
+        return 1
+    fi
+
+    total_rooms=$(awk -F, '$1 ~ /^[0-9]+$/ { count++ } END { print count + 0 }' \
+        "$rooms_db")
+
+    LC_ALL=C awk -F, -v day="$day" -v label="$report_date" -v rooms="$total_rooms" '
+        $12 != "" && $12 <= day &&
+            ($11 == "Checked-In" || ($11 == "Checked-Out" && day < $13)) {
+            occupied[$2] = 1
+        }
+        END {
+            for (room in occupied) count++
+            rate = rooms ? (count / rooms) * 100 : 0
+            printf "\nDaily occupancy for %s\n", label
+            printf "Occupied rooms  %d of %d\nOccupancy rate  %.2f%%\n", count, rooms, rate
+        }
+    ' "$bookings_db"
+}
+
+revenue_summary() {
+    local start end
+
+    read -r -p "Start date (DD-MM-YYYY): " start || return
+    read -r -p "End date (DD-MM-YYYY): " end || return
+
+    if ! valid_date "$start" || ! valid_date "$end"; then
+        echo "Error: Enter valid dates."
+        return 1
+    fi
+
+    start=$(iso_date "$start")
+    end=$(iso_date "$end")
+    if [[ "$start" > "$end" ]]; then
+        echo "Error: Start date must be on or before the end date."
+        return 1
+    fi
+
+    LC_ALL=C awk -F, -v start="$start" -v end="$end" '
+        $11 == "Checked-Out" && $13 >= start && $13 <= end && $14 != "" {
+            total += $14
+            invoices++
+        }
+        END {
+            printf "\nRevenue from %s through %s\n", start, end
+            printf "Invoices  %d\nRevenue   ₹%.2f\n", invoices, total
+        }
+    ' "$bookings_db"
+}
 init_db
 while true; do
     echo -e "\nHotel Booking System: "
@@ -328,8 +464,11 @@ while true; do
     echo "5. Cancel Booking"
     echo "6. View All Bookings"
     echo "7. Search guest"
-    echo "8. Exit"
-    read -r -p "Choose an option [1-7]: " choice || [[ -n "$choice" ]] || input_closed
+    echo "8. Check Room Availability"
+    echo "9. Daily Occupancy Rate"
+    echo "10. Revenue Summary"
+    echo "11. Exit"
+    read -r -p "Choose an option [1-11]: " choice || [[ -n "$choice" ]] || input_closed
 
     case $choice in
         1) view_rooms ;;
@@ -339,7 +478,10 @@ while true; do
         5) cancel_booking ;;
         6) view_bookings ;;
         7) search_guest ;;
-        8) echo "Exiting system. Goodbye!"; exit 0 ;;
+        8) view_rooms available ;;
+        9) daily_occupancy ;;
+        10) revenue_summary ;;
+        11) echo "Exiting system. Goodbye!"; exit 0 ;;
         *) echo "Invalid option. Please try again." ;;
     esac
 done
